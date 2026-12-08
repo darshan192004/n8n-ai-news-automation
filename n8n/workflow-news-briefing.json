@@ -1,0 +1,435 @@
+{
+  "name": "Daily AI & Tech News Briefing - Telegram",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "hours",
+              "hours": 8,
+              "minutes": 0
+            },
+            {
+              "field": "hours",
+              "hours": 17,
+              "minutes": 0
+            }
+          ]
+        },
+        "timezone": "Asia/Kolkata"
+      },
+      "id": "schedule-trigger",
+      "name": "Schedule Trigger",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.1,
+      "position": [
+        240,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "url": "https://techcrunch.com/tag/artificial-intelligence/feed/",
+        "returnAll": true
+      },
+      "continueOnFail": true,
+      "id": "rss-techcrunch",
+      "name": "RSS - TechCrunch AI",
+      "type": "n8n-nodes-base.rssFeedRead",
+      "typeVersion": 1,
+      "position": [
+        460,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "url": "https://www.theverge.com/rss/ai-artificial-intelligence.xml",
+        "returnAll": true
+      },
+      "continueOnFail": true,
+      "id": "rss-verge",
+      "name": "RSS - The Verge AI",
+      "type": "n8n-nodes-base.rssFeedRead",
+      "typeVersion": 1,
+      "position": [
+        460,
+        260
+      ]
+    },
+    {
+      "parameters": {
+        "url": "https://news.ycombinator.com/rss",
+        "returnAll": true
+      },
+      "continueOnFail": true,
+      "id": "rss-hackernews",
+      "name": "RSS - Hacker News",
+      "type": "n8n-nodes-base.rssFeedRead",
+      "typeVersion": 1,
+      "position": [
+        460,
+        420
+      ]
+    },
+    {
+      "parameters": {
+        "url": "https://venturebeat.com/ai/feed/",
+        "returnAll": true
+      },
+      "continueOnFail": true,
+      "id": "rss-venturebeat",
+      "name": "RSS - VentureBeat AI",
+      "type": "n8n-nodes-base.rssFeedRead",
+      "typeVersion": 1,
+      "position": [
+        460,
+        580
+      ]
+    },
+    {
+      "parameters": {
+        "url": "https://export.arxiv.org/rss/cs.AI",
+        "returnAll": true
+      },
+      "continueOnFail": true,
+      "id": "rss-arxiv",
+      "name": "RSS - ArXiv CS.AI",
+      "type": "n8n-nodes-base.rssFeedRead",
+      "typeVersion": 1,
+      "position": [
+        460,
+        740
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "append",
+        "numberInputs": 5
+      },
+      "id": "merge-sources",
+      "name": "Merge All Sources",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3,
+      "position": [
+        700,
+        420
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const items = $input.all();\nconst now = new Date();\nconst twentyFourHoursAgo = new Date(now.getTime() - 24 * 60 * 60 * 1000);\nconst seenTitles = new Set();\nconst seenUrls = new Set();\nconst cleaned = [];\n\nfor (const item of items) {\n  const json = item.json || {};\n  // skip error items from failed RSS fetches\n  if (json.error && !json.title && !json.link) continue;\n  let title = json.title || json.name || '';\n  let link = json.link || json.url || json.guid || '';\n  let summary = json.summary || json.description || json.contentSnippet || json.content || '';\n  let publishedAt = json.pubDate || json.isoDate || json.published || json.created || '';\n\n  const stripHtml = (str) => String(str || '').replace(/<[^>]*>/g, '').replace(/\\s+/g, ' ').trim();\n  title = stripHtml(title);\n  summary = stripHtml(summary);\n\n  if (!title || !link) continue;\n  // skip obvious error strings\n  if (/^request failed/i.test(title)) continue;\n\n  let itemDate = null;\n  if (publishedAt) {\n    itemDate = new Date(publishedAt);\n    if (isNaN(itemDate.getTime())) itemDate = null;\n  }\n\n  // Keep items with no parseable date (some feeds) but prefer recent; drop only if clearly old\n  if (itemDate && itemDate < twentyFourHoursAgo) continue;\n\n  const normTitle = title.toLowerCase().replace(/\\s+/g, ' ').trim();\n  if (seenTitles.has(normTitle)) continue;\n  seenTitles.add(normTitle);\n\n  if (seenUrls.has(link)) continue;\n  seenUrls.add(link);\n\n  cleaned.push({\n    title,\n    link,\n    summary: summary.slice(0, 400),\n    publishedAt: itemDate ? itemDate.toISOString() : (publishedAt || '')\n  });\n}\n\ncleaned.sort((a, b) => {\n  const da = a.publishedAt ? new Date(a.publishedAt).getTime() : 0;\n  const db = b.publishedAt ? new Date(b.publishedAt).getTime() : 0;\n  return db - da;\n});\n\nconst top = cleaned.slice(0, 15);\nreturn [{ json: { items: top, count: top.length } }];",
+        "outputOptions": {}
+      },
+      "id": "clean-dedup",
+      "name": "Clean & Deduplicate",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        960,
+        420
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "number": [
+            {
+              "value1": "={{ $json.count }}",
+              "operation": "larger",
+              "value2": 0
+            }
+          ]
+        }
+      },
+      "id": "if-has-articles",
+      "name": "Has New Articles?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [
+        1220,
+        420
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://openrouter.ai/api/v1/chat/completions",
+        "authentication": "none",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "Bearer YOUR_OPENROUTER_API_KEY"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "name": "HTTP-Referer",
+              "value": "https://n8n.local"
+            },
+            {
+              "name": "X-Title",
+              "value": "n8n News Briefing"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ model: 'openai/gpt-4o-mini', messages: [ { role: 'system', content: \"You are a Senior Tech & AI News Editor. You receive a JSON array of news articles (title, link, summary, publishedAt) about AI and technology from the last 24 hours. Your task:\\n1. Group overlapping/duplicate stories about the same announcement.\\n2. Select the top 5-7 most impactful developments.\\n3. Write a combined daily news digest.\\n\\nFormat:\\n- A catchy hook headline with today's date.\\n- Bullet points: **bold key takeaway** + one-sentence explanation + source link.\\n- Keep it concise and optimized for Telegram (plain text, no tables, under ~3000 characters).\\n- Use emojis sparingly (\ud83e\udd16\ud83d\ude80\ud83d\udcf0).\\n- Include the source URL for each story.\\n\\nOutput only the digest, no preamble.\" }, { role: 'user', content: JSON.stringify($json.items) } ], max_tokens: 900, temperature: 0.5 }) }}",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "id": "synthesize-digest",
+      "name": "Synthesize Digest (OpenRouter)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1480,
+        260
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const data = $json;\nconst content = data.choices?.[0]?.message?.content || data.message?.content || '';\nif (!content) {\n  throw new Error('No content in LLM response: ' + JSON.stringify(data).slice(0, 500));\n}\nreturn [{ json: { digest: content } }];",
+        "outputOptions": {}
+      },
+      "id": "extract-response",
+      "name": "Extract LLM Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1740,
+        260
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.telegram.org/botYOUR_TELEGRAM_BOT_TOKEN/sendMessage",
+        "authentication": "none",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ chat_id: 'YOUR_TELEGRAM_CHAT_ID', text: $json.digest, parse_mode: 'Markdown', disable_web_page_preview: true }) }}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "telegram-send",
+      "name": "Send to Telegram",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2000,
+        260
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.telegram.org/botYOUR_TELEGRAM_BOT_TOKEN/sendMessage",
+        "authentication": "none",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ chat_id: 'YOUR_TELEGRAM_CHAT_ID', text: '\u26a1\ufe0f Daily AI & Tech Briefing\\n\\nNo new AI/tech articles found in the last 24 hours. Everything quiet today!', disable_web_page_preview: true }) }}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "telegram-no-news",
+      "name": "Telegram - No News",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1480,
+        620
+      ]
+    }
+  ],
+  "connections": {
+    "Schedule Trigger": {
+      "main": [
+        [
+          {
+            "node": "RSS - TechCrunch AI",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "RSS - The Verge AI",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "RSS - Hacker News",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "RSS - VentureBeat AI",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "RSS - ArXiv CS.AI",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "RSS - TechCrunch AI": {
+      "main": [
+        [
+          {
+            "node": "Merge All Sources",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "RSS - The Verge AI": {
+      "main": [
+        [
+          {
+            "node": "Merge All Sources",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "RSS - Hacker News": {
+      "main": [
+        [
+          {
+            "node": "Merge All Sources",
+            "type": "main",
+            "index": 2
+          }
+        ]
+      ]
+    },
+    "RSS - VentureBeat AI": {
+      "main": [
+        [
+          {
+            "node": "Merge All Sources",
+            "type": "main",
+            "index": 3
+          }
+        ]
+      ]
+    },
+    "RSS - ArXiv CS.AI": {
+      "main": [
+        [
+          {
+            "node": "Merge All Sources",
+            "type": "main",
+            "index": 4
+          }
+        ]
+      ]
+    },
+    "Merge All Sources": {
+      "main": [
+        [
+          {
+            "node": "Clean & Deduplicate",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Clean & Deduplicate": {
+      "main": [
+        [
+          {
+            "node": "Has New Articles?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has New Articles?": {
+      "main": [
+        [
+          {
+            "node": "Synthesize Digest (OpenRouter)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Telegram - No News",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Synthesize Digest (OpenRouter)": {
+      "main": [
+        [
+          {
+            "node": "Extract LLM Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract LLM Response": {
+      "main": [
+        [
+          {
+            "node": "Send to Telegram",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "versionId": "placeholder",
+  "meta": {
+    "instanceId": "placeholder",
+    "templateCredsSetupCompleted": false
+  },
+  "id": "workflow-news-briefing",
+  "active": false,
+  "updatedAt": "2026-12-08T12:55:00.000Z",
+  "createdAt": "2026-12-08T12:55:00.000Z"
+}

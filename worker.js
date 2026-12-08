@@ -1,0 +1,203 @@
+/**
+ * Daily AI & Tech News Briefing - Cloudflare Worker (free, no credit card)
+ * - Cron: sends digest 3x/day (8:00 AM, 12:00 PM, 5:00 PM IST)
+ * - Telegram webhook: send /news to the bot to get a digest on demand
+ *
+ * Required secrets (Worker Settings > Variables and Secrets):
+ *   OPENROUTER_API_KEY  - OpenRouter API key
+ *   TELEGRAM_BOT_TOKEN  - Telegram bot token
+ *   TELEGRAM_CHAT_ID    - Your Telegram chat id (e.g. 743724530)
+ *   WEBHOOK_SECRET      - Random string used in webhook URL path
+ * Optional:
+ *   OPENROUTER_MODEL    - default: openai/gpt-4o-mini
+ */
+
+const FEEDS = [
+  "https://techcrunch.com/tag/artificial-intelligence/feed/",
+  "https://www.theverge.com/rss/ai-artificial-intelligence/index.xml",
+  "https://hnrss.org/frontpage",
+  "https://venturebeat.com/category/ai/feed/",
+  "https://export.arxiv.org/rss/cs.AI",
+];
+
+export default {
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(runBriefing(env, { source: "cron", chatId: env.TELEGRAM_CHAT_ID, silentIfEmpty: true }));
+  },
+
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+
+    if (request.method === "GET" && (url.pathname === "/" || url.pathname === "/health")) {
+      return new Response("OK - news briefing worker. POST Telegram webhook to /telegram/<WEBHOOK_SECRET> or GET /run?secret=<WEBHOOK_SECRET>", {
+        headers: { "content-type": "text/plain; charset=utf-8" },
+      });
+    }
+
+    if (request.method === "GET" && url.pathname === "/run") {
+      if (!env.WEBHOOK_SECRET || url.searchParams.get("secret") !== env.WEBHOOK_SECRET) {
+        return new Response("Unauthorized", { status: 401 });
+      }
+      const result = await runBriefing(env, { source: "manual", chatId: env.TELEGRAM_CHAT_ID, silentIfEmpty: false });
+      return json(result);
+    }
+
+    if (request.method === "POST" && url.pathname === `/telegram/${env.WEBHOOK_SECRET}`) {
+      let update;
+      try { update = await request.json(); } catch { return new Response("Bad JSON", { status: 400 }); }
+
+      const msg = update.message || update.edited_message;
+      const chatId = msg?.chat?.id;
+      const text = (msg?.text || "").trim();
+
+      if (!chatId || String(chatId) !== String(env.TELEGRAM_CHAT_ID)) {
+        return json({ ok: true, ignored: "unauthorized chat" });
+      }
+
+      const t = text.toLowerCase();
+      const wantsNews = !t || t === "/start" || t === "/news" || t === "/briefing" || t.includes("news") || t.includes("briefing");
+      if (!wantsNews) {
+        await sendTelegram(env, chatId, "Send /news to get the latest AI & tech briefing.");
+        return json({ ok: true });
+      }
+
+      await sendTelegram(env, chatId, "⏳ Fetching latest AI & tech news...");
+      const result = await runBriefing(env, { source: "telegram", chatId, silentIfEmpty: false });
+      return json({ ok: true, result });
+    }
+
+    return new Response("Not found", { status: 404 });
+  },
+};
+
+async function runBriefing(env, { source, chatId, silentIfEmpty }) {
+  try {
+    const items = await fetchAllItems();
+    console.log(`[${source}] fetched ${items.length} fresh items`);
+    if (items.length === 0) {
+      if (silentIfEmpty) return { ok: true, sent: false, reason: "no fresh items" };
+      await sendTelegram(env, chatId, "⚡️ Daily AI & Tech Briefing\n\nNo new AI/tech articles found in the last 24 hours. Everything quiet today!");
+      return { ok: true, sent: true, empty: true };
+    }
+    const digest = await buildDigest(env, items);
+    await sendTelegram(env, chatId, digest);
+    return { ok: true, sent: true, items: items.length, chars: digest.length };
+  } catch (err) {
+    console.error("briefing error:", err);
+    if (!silentIfEmpty && chatId) await sendTelegram(env, chatId, `⚠️ News briefing failed: ${String(err).slice(0, 300)}`);
+    return { ok: false, error: String(err) };
+  }
+}
+
+async function fetchAllItems() {
+  const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+  const seenTitles = new Set();
+  const seenUrls = new Set();
+  const items = [];
+  const results = await Promise.allSettled(FEEDS.map(async (url) => {
+    const res = await fetch(url, { headers: { "user-agent": "news-briefing-worker/1.0" } });
+    if (!res.ok) throw new Error(`${url} -> ${res.status}`);
+    return parseFeed(await res.text());
+  }));
+  for (const r of results) {
+    if (r.status !== "fulfilled") { console.error("feed failed:", r.reason); continue; }
+    for (const entry of r.value) {
+      const title = cleanText(entry.title);
+      const link = (entry.link || "").trim();
+      const summary = cleanText(entry.summary).slice(0, 400);
+      const ts = entry.publishedAt ? Date.parse(entry.publishedAt) : NaN;
+      if (!title || !link) continue;
+      if (!Number.isNaN(ts) && ts < cutoff) continue;
+      const normTitle = title.toLowerCase().replace(/\s+/g, " ").trim();
+      if (seenTitles.has(normTitle) || seenUrls.has(link)) continue;
+      seenTitles.add(normTitle); seenUrls.add(link);
+      items.push({ title, link, summary, publishedAt: Number.isNaN(ts) ? "" : new Date(ts).toISOString(), _ts: Number.isNaN(ts) ? 0 : ts });
+    }
+  }
+  items.sort((a, b) => b._ts - a._ts);
+  for (const it of items) delete it._ts;
+  return items.slice(0, 15);
+}
+
+function parseFeed(xml) {
+  const items = [];
+  const rssItems = xml.match(/<item\b[\s\S]*?<\/item>/gi) || [];
+  for (const block of rssItems) items.push(parseBlock(block, "rss"));
+  if (rssItems.length === 0) {
+    const atomEntries = xml.match(/<entry\b[\s\S]*?<\/entry>/gi) || [];
+    for (const block of atomEntries) items.push(parseBlock(block, "atom"));
+  }
+  return items;
+}
+
+function parseBlock(block, kind) {
+  const title = getTag(block, "title");
+  let link = getTag(block, "link");
+  if (!link && kind === "atom") {
+    const m = block.match(/<link\b[^>]*\bhref=["']([^"']+)["'][^>]*\/?>/i);
+    link = m ? m[1] : "";
+  }
+  if (kind === "atom") {
+    const alt = block.match(/<link\b[^>]*\brel=["']alternate["'][^>]*\bhref=["']([^"']+)["'][^>]*\/?>/i)
+      || block.match(/<link\b[^>]*\bhref=["']([^"']+)["'][^>]*\brel=["']alternate["'][^>]*\/?>/i);
+    if (alt) link = alt[1];
+  }
+  const summary = getTag(block, "description") || getTag(block, "summary") || getTag(block, "content:encoded") || getTag(block, "content");
+  const publishedAt = getTag(block, "pubDate") || getTag(block, "published") || getTag(block, "updated") || getTag(block, "dc:date");
+  return { title, link, summary, publishedAt };
+}
+
+function getTag(xml, tag) {
+  const safe = tag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const re = new RegExp(`<${safe}\\b[^>]*>([\\s\\S]*?)<\\/${safe}>`, "i");
+  const m = xml.match(re);
+  if (!m) return "";
+  let val = m[1].trim();
+  const cdata = val.match(/^<!\[CDATA\[([\s\S]*?)\]\]>$/i);
+  if (cdata) val = cdata[1];
+  return decodeEntities(val).trim();
+}
+
+function decodeEntities(str) {
+  return str
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")
+    .replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&nbsp;/g, " ")
+    .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n)))
+    .replace(/&#x([0-9a-f]+);/gi, (_, n) => String.fromCharCode(parseInt(n, 16)));
+}
+
+function cleanText(str) {
+  return decodeEntities(String(str || "")).replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim();
+}
+
+async function buildDigest(env, items) {
+  const today = new Date().toLocaleDateString("en-US", { timeZone: "Asia/Kolkata", year: "numeric", month: "long", day: "numeric" });
+  const system = `You are a Senior Tech & AI News Editor. You receive a JSON array of news articles (title, link, summary, publishedAt) about AI and technology from the last 24 hours. Your task:\n1. Group overlapping/duplicate stories about the same announcement.\n2. Select the top 5-7 most impactful developments.\n3. Write a combined daily news digest.\n\nFormat:\n- A catchy hook headline with today's date (${today}, IST).\n- Bullet points: **bold key takeaway** + one-sentence explanation + source link.\n- Keep it concise and optimized for Telegram (plain text, no tables, under ~3000 characters).\n- Use emojis sparingly (🤖🚀📰).\n- Include the source URL for each story.\n\nOutput only the digest, no preamble.`;
+  const model = env.OPENROUTER_MODEL || "openai/gpt-4o-mini";
+  const res = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+    method: "POST",
+    headers: { "Authorization": `Bearer ${env.OPENROUTER_API_KEY}`, "Content-Type": "application/json", "HTTP-Referer": "https://news-briefing.worker", "X-Title": "n8n News Briefing" },
+    body: JSON.stringify({ model, messages: [{ role: "system", content: system }, { role: "user", content: JSON.stringify(items) }], max_tokens: 900, temperature: 0.5 }),
+  });
+  if (!res.ok) throw new Error(`OpenRouter ${res.status}: ${(await res.text()).slice(0, 400)}`);
+  const data = await res.json();
+  const content = data?.choices?.[0]?.message?.content?.trim();
+  if (!content) throw new Error(`Empty LLM response: ${JSON.stringify(data).slice(0, 400)}`);
+  return content;
+}
+
+async function sendTelegram(env, chatId, text) {
+  const res = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ chat_id: String(chatId), text: text.slice(0, 4096), disable_web_page_preview: true }),
+  });
+  const body = await res.text();
+  if (!res.ok) { console.error("Telegram error:", body); throw new Error(`Telegram ${res.status}: ${body.slice(0, 300)}`); }
+  return JSON.parse(body);
+}
+
+function json(obj, status = 200) {
+  return new Response(JSON.stringify(obj), { status, headers: { "content-type": "application/json; charset=utf-8" } });
+}
