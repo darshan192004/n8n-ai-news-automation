@@ -211,31 +211,105 @@ function cleanText(str) {
   return decodeEntities(String(str || "")).replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim();
 }
 
+function shortLink(raw) {
+  try {
+    const u = new URL(raw);
+    // Drop tracking/query params to keep links short (keep essential ones)
+    u.search = "";
+    u.hash = "";
+    // remove common trailing index
+    let s = u.toString();
+    if (s.length > 120) s = s.slice(0, 117) + "...";
+    return s;
+  } catch {
+    return String(raw || "").slice(0, 120);
+  }
+}
+
+async function resolveGoogleNewsLinks(items) {
+  // Resolve Google News redirect URLs to real article URLs (keeps messages short/useful)
+  const out = [];
+  for (const it of items) {
+    let link = it.link || "";
+    if (/^https?:\/\/news\.google\.com\//i.test(link)) {
+      try {
+        const r = await fetch(link, { redirect: "follow", headers: { "user-agent": "Mozilla/5.0 (compatible; NewsBriefingBot/1.0)" } });
+        if (r.url && !/news\.google\.com/i.test(r.url)) link = r.url;
+      } catch (e) {
+        // keep original
+      }
+    }
+    out.push({ ...it, link: shortLink(link) });
+  }
+  return out;
+}
+
 async function buildDigest(env, items) {
   const today = new Date().toLocaleDateString("en-US", { timeZone: "Asia/Kolkata", year: "numeric", month: "long", day: "numeric" });
-  const system = `You are a Senior Tech & AI News Editor. You receive a JSON array of news articles (title, link, summary, publishedAt) about AI and technology from the last 24 hours. Your task:\n1. Group overlapping/duplicate stories about the same announcement.\n2. Select the top 5-7 most impactful developments.\n3. Write a combined daily news digest.\n\nFormat:\n- A catchy hook headline with today's date (${today}, IST).\n- Bullet points: **bold key takeaway** + one-sentence explanation + source link.\n- Keep it concise and optimized for Telegram (plain text, no tables, under ~3000 characters).\n- Use emojis sparingly (🤖🚀📰).\n- Include the source URL for each story.\n\nOutput only the digest, no preamble.`;
+  const cleanItems = (await resolveGoogleNewsLinks(items)).map(({ title, link, publishedAt }) => ({ title, link, publishedAt }));
+
+  const system = `You are a Senior Tech & AI News Editor. You receive a JSON array of news items (title, link, publishedAt) from the last 24 hours.
+Task:
+1. Group overlapping/duplicate stories about the same announcement.
+2. Pick the top 8-10 most impactful AI/tech developments.
+3. Write a SHORT Telegram digest.
+
+Format (strict):
+- First line: "🤖 AI & Tech News — ${today} (IST)"
+- Then one line per story: "• <headline> — <link>"
+- Headlines only (no explanations, no summaries, no bold, no extra text).
+- Use the provided link as-is (do not replace with RSS links).
+- Keep total under 3500 characters.
+
+Output only the digest.`;
+
   const model = env.OPENROUTER_MODEL || "openai/gpt-4o-mini";
   const res = await fetch("https://openrouter.ai/api/v1/chat/completions", {
     method: "POST",
     headers: { "Authorization": `Bearer ${env.OPENROUTER_API_KEY}`, "Content-Type": "application/json", "HTTP-Referer": "https://news-briefing.worker", "X-Title": "n8n News Briefing" },
-    body: JSON.stringify({ model, messages: [{ role: "system", content: system }, { role: "user", content: JSON.stringify(items) }], max_tokens: 900, temperature: 0.5 }),
+    body: JSON.stringify({
+      model,
+      messages: [
+        { role: "system", content: system },
+        { role: "user", content: JSON.stringify(cleanItems) }
+      ],
+      max_tokens: 700,
+      temperature: 0.3,
+    }),
   });
   if (!res.ok) throw new Error(`OpenRouter ${res.status}: ${(await res.text()).slice(0, 400)}`);
   const data = await res.json();
-  const content = data?.choices?.[0]?.message?.content?.trim();
+  let content = data?.choices?.[0]?.message?.content?.trim();
   if (!content) throw new Error(`Empty LLM response: ${JSON.stringify(data).slice(0, 400)}`);
+  // Hard cap for Telegram message limit
+  if (content.length > 3900) content = content.slice(0, 3890) + "\n…";
   return content;
 }
 
 async function sendTelegram(env, chatId, text) {
-  const res = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ chat_id: String(chatId), text: text.slice(0, 4096), disable_web_page_preview: true }),
-  });
-  const body = await res.text();
-  if (!res.ok) { console.error("Telegram error:", body); throw new Error(`Telegram ${res.status}: ${body.slice(0, 300)}`); }
-  return JSON.parse(body);
+  // Telegram limit is 4096 chars per message; split if needed
+  const chunks = [];
+  let remaining = String(text || "");
+  while (remaining.length > 0) {
+    if (remaining.length <= 4000) { chunks.push(remaining); break; }
+    let cut = remaining.lastIndexOf("\n", 4000);
+    if (cut < 1000) cut = 4000;
+    chunks.push(remaining.slice(0, cut));
+    remaining = remaining.slice(cut).trimStart();
+  }
+
+  let last;
+  for (const chunk of chunks.slice(0, 3)) { // max 3 messages
+    const res = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ chat_id: String(chatId), text: chunk, disable_web_page_preview: true }),
+    });
+    const body = await res.text();
+    if (!res.ok) { console.error("Telegram error:", body); throw new Error(`Telegram ${res.status}: ${body.slice(0, 300)}`); }
+    last = JSON.parse(body);
+  }
+  return last;
 }
 
 function json(obj, status = 200) {
