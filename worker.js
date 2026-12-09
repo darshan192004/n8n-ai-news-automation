@@ -13,11 +13,21 @@
  */
 
 const FEEDS = [
-  "https://techcrunch.com/tag/artificial-intelligence/feed/",
+  // Direct source feeds
+  "https://techcrunch.com/category/artificial-intelligence/feed/",
   "https://www.theverge.com/rss/ai-artificial-intelligence/index.xml",
   "https://hnrss.org/frontpage",
+  "https://news.ycombinator.com/rss",
   "https://venturebeat.com/category/ai/feed/",
+  "https://arstechnica.com/ai/feed/",
+  "https://www.technologyreview.com/topic/artificial-intelligence/feed",
+  "https://www.wired.com/feed/tag/ai/latest/rss",
   "https://export.arxiv.org/rss/cs.AI",
+  // Google News fallbacks (reliable from Cloudflare; covers the same sites when direct feeds block bots)
+  "https://news.google.com/rss/search?q=site:techcrunch.com+(AI+OR+artificial+intelligence)+when:2d&hl=en-US&gl=US&ceid=US:en",
+  "https://news.google.com/rss/search?q=site:theverge.com+(AI+OR+artificial+intelligence)+when:2d&hl=en-US&gl=US&ceid=US:en",
+  "https://news.google.com/rss/search?q=site:venturebeat.com+(AI+OR+artificial+intelligence)+when:2d&hl=en-US&gl=US&ceid=US:en",
+  "https://news.google.com/rss/search?q=(artificial+intelligence+OR+%22AI+model%22+OR+LLM)+when:1d&hl=en-US&gl=US&ceid=US:en",
 ];
 
 export default {
@@ -95,7 +105,13 @@ async function fetchAllItems() {
   const seenUrls = new Set();
   const items = [];
   const results = await Promise.allSettled(FEEDS.map(async (url) => {
-    const res = await fetch(url, { headers: { "user-agent": "news-briefing-worker/1.0" } });
+    const res = await fetch(url, {
+      headers: {
+        "user-agent": "Mozilla/5.0 (compatible; NewsBriefingBot/1.0; +https://github.com/darshan192004/n8n-ai-news-automation)",
+        "accept": "application/rss+xml, application/atom+xml, application/xml, text/xml, */*;q=0.8",
+      },
+      redirect: "follow",
+    });
     if (!res.ok) throw new Error(`${url} -> ${res.status}`);
     return parseFeed(await res.text());
   }));
