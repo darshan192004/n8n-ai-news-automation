@@ -105,15 +105,39 @@ async function fetchAllItems() {
   const seenUrls = new Set();
   const items = [];
   const results = await Promise.allSettled(FEEDS.map(async (url) => {
-    const res = await fetch(url, {
-      headers: {
-        "user-agent": "Mozilla/5.0 (compatible; NewsBriefingBot/1.0; +https://github.com/darshan192004/n8n-ai-news-automation)",
-        "accept": "application/rss+xml, application/atom+xml, application/xml, text/xml, */*;q=0.8",
-      },
-      redirect: "follow",
-    });
-    if (!res.ok) throw new Error(`${url} -> ${res.status}`);
-    return parseFeed(await res.text());
+    // 1) Try direct fetch first (works for ArXiv, HN, some others)
+    try {
+      const res = await fetch(url, {
+        headers: {
+          "user-agent": "Mozilla/5.0 (compatible; NewsBriefingBot/1.0; +https://github.com/darshan192004/n8n-ai-news-automation)",
+          "accept": "application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.8",
+        },
+        redirect: "follow",
+      });
+      if (res.ok) {
+        const parsed = parseFeed(await res.text());
+        if (parsed.length > 0) return parsed;
+      } else {
+        console.error(`direct feed ${res.status}: ${url}`);
+      }
+    } catch (e) {
+      console.error(`direct feed error: ${url} ${e}`);
+    }
+
+    // 2) Fallback via rss2json public API (bypasses Cloudflare/datacenter bot blocks on sites like TechCrunch/VentureBeat)
+    const proxy = `https://api.rss2json.com/v1/api.json?rss_url=${encodeURIComponent(url)}`;
+    const pr = await fetch(proxy, { headers: { "accept": "application/json" } });
+    if (!pr.ok) throw new Error(`rss2json ${pr.status} for ${url}`);
+    const data = await pr.json();
+    if (data.status !== "ok" || !Array.isArray(data.items)) {
+      throw new Error(`rss2json bad response for ${url}: ${JSON.stringify(data).slice(0, 200)}`);
+    }
+    return data.items.map((it) => ({
+      title: it.title || "",
+      link: it.link || it.guid || "",
+      summary: it.description || it.content || "",
+      publishedAt: it.pubDate || it.created || "",
+    }));
   }));
   for (const r of results) {
     if (r.status !== "fulfilled") { console.error("feed failed:", r.reason); continue; }
