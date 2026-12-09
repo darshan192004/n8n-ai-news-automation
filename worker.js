@@ -91,7 +91,9 @@ async function runBriefing(env, { source, chatId, silentIfEmpty }) {
     }
     const digest = await buildDigest(env, items);
     await sendTelegram(env, chatId, digest);
-    return { ok: true, sent: true, items: items.length, chars: digest.length };
+    const byHost = {};
+    for (const it of items) { try { const h=new URL(it.link).hostname.replace(/^www\./,''); byHost[h]=(byHost[h]||0)+1; } catch {} }
+    return { ok: true, sent: true, items: items.length, chars: digest.length, sources: byHost };
   } catch (err) {
     console.error("briefing error:", err);
     if (!silentIfEmpty && chatId) await sendTelegram(env, chatId, `⚠️ News briefing failed: ${String(err).slice(0, 300)}`);
@@ -156,7 +158,58 @@ async function fetchAllItems() {
   }
   items.sort((a, b) => b._ts - a._ts);
   for (const it of items) delete it._ts;
-  return items.slice(0, 15);
+
+  // Balance sources so one feed (e.g. ArXiv/Google News) doesn't dominate
+  const buckets = new Map();
+  for (const it of items) {
+    let host = "other";
+    try { host = new URL(it.link).hostname.replace(/^www\./, ""); } catch {}
+    // normalize common hosts
+    if (host.includes("news.google.com")) host = "news.google.com";
+    if (host.endsWith("arxiv.org")) host = "arxiv.org";
+    if (!buckets.has(host)) buckets.set(host, []);
+    buckets.get(host).push(it);
+  }
+
+  const preferredOrder = [
+    "techcrunch.com","theverge.com","venturebeat.com","arstechnica.com",
+    "technologyreview.com","wired.com","news.ycombinator.com","hnrss.org",
+    "arxiv.org","news.google.com"
+  ];
+  const hosts = [...buckets.keys()].sort((a,b) => {
+    const ia = preferredOrder.findIndex(p => a.includes(p)); 
+    const ib = preferredOrder.findIndex(p => b.includes(p));
+    return (ia === -1 ? 999 : ia) - (ib === -1 ? 999 : ib);
+  });
+
+  const mixed = [];
+  const maxPerHost = 3;
+  const usedPerHost = {};
+  let added = true;
+  while (mixed.length < 20 && added) {
+    added = false;
+    for (const h of hosts) {
+      const arr = buckets.get(h) || [];
+      const used = usedPerHost[h] || 0;
+      if (used >= arr.length || used >= maxPerHost) continue;
+      mixed.push(arr[used]);
+      usedPerHost[h] = used + 1;
+      added = true;
+      if (mixed.length >= 20) break;
+    }
+  }
+
+  // If still short, fill remaining by recency
+  if (mixed.length < 15) {
+    const seen = new Set(mixed.map(i => i.link));
+    for (const it of items) {
+      if (seen.has(it.link)) continue;
+      mixed.push(it); seen.add(it.link);
+      if (mixed.length >= 20) break;
+    }
+  }
+
+  return mixed.slice(0, 20);
 }
 
 function parseFeed(xml) {
